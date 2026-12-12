@@ -142,6 +142,9 @@ static void guest_heap_free(uint32_t va) {
     if (!va) return;
     BlockHdr *h = hdr(va);
     pthread_mutex_lock(&heap_mutex);
+#ifdef GUEST_HEAP_ON_FREE
+    GUEST_HEAP_ON_FREE(va, h->req);
+#endif
     h->magic = 0;
     const uint32_t size = 1u << h->cls;
     while (heap_q_count && (heap_q_count == QUARANTINE_SLOTS || heap_q_bytes + size > QUARANTINE_BYTES)) {

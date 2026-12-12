@@ -332,13 +332,28 @@ def setjmp_frames(body):
  slots across that call (the Switch compiler kept thread-local offsets there), which the resuming
  call never wrote. Unoptimized code keeps only its declared locals in fixed slots and rebuilds
  every constant where it is used; the one local read after such a call, the guest frame pointer,
- is the same in both calls, as the game's own scheduler requires. Idempotent."""
+ is the same in both calls, as the game's own scheduler requires. Calls at C returns retire the
+ native frame's contexts before its stack can be reused. Idempotent."""
  if 'recomp_setjmp_slot' not in body or SETJMP_FRAME_PRAGMA in body:return body
+ body=body.replace('return;', '{ extern void recomp_setjmp_leave(void); recomp_setjmp_leave(); return; }')
  return '#pragma GCC push_options\n'+SETJMP_FRAME_PRAGMA+'\n'+body+'\n#pragma GCC pop_options\n'
 
 def setjmp_wrap(lines):
  return ['{ int _sjv = setjmp(*recomp_setjmp_slot(MEM32(esp)));',
          '  if (_sjv) { ebp = g_seh_ebp; eax = (uint32_t)_sjv; } else {',*lines,'} } /* imported _setjmp3 */']
+
+def script_stack_retirement(instruction, lines):
+ """Observe the verified game's script-pool reset after it clears the object's state.
+
+ The pool keeps the allocation at object +0x50 (size at +0x54) for its next script.
+ Its translated frames expire at the reset, even when the CRT never sees a free.
+ """
+ if instruction.address != 0x005CA895:
+  return lines
+ if instruction.bytes_hex != 'c7404c00000000':
+  raise ValueError('Unexpected original script-pool reset at 005CA895')
+ return [*lines, '{ extern void recomp_script_stack_retired(uint32_t, uint32_t);',
+         '  recomp_script_stack_retired(MEM32(eax + 0x50u), MEM32(eax + 0x54u)); }']
 
 def translation_inputs():
  paths=[f for f in S.XR.rglob('*.py')if '__pycache__'not in str(f)]+[V.ROOT/'tools/pipeline/sh2_compat.py',V.ROOT/'tools/pipeline/prepare_executable.py']
@@ -426,6 +441,8 @@ def translate(catalog,out,live_calls=False,dll=False):
   if live_calls and i.mnemonic == 'rdtsc':
    site = f'0x{i.address:08X}u'
    return [f'psychonauts_timing_begin({site});', *lines, f'psychonauts_timing_end({site});']
+  if live_calls and not dll:
+   return script_stack_retirement(i,lines)
   return lines
  ft.lifter.lift_instruction=MethodType(instruction,ft.lifter)
  # Calls are lifted through _lift_call, not lift_instruction.
@@ -453,7 +470,7 @@ def translate(catalog,out,live_calls=False,dll=False):
  from tools.pipeline.fast_functions import fast_function,selected,hot_function,hot_selected,shadow_selected
  fast,fast_digest=selected();hot,hot_digest=hot_selected();shadow,shadow_digest=shadow_selected()
  env=key([SCHEMA,catalog['input_sha256'],translation_inputs(),inspect.getsource(translate),inspect.getsource(RecordedMetadata),helper_state,live_calls,
-          inspect.getsource(setjmp_wrap),inspect.getsource(setjmp_entries),inspect.getsource(is_setjmp_call),inspect.getsource(setjmp_frames),
+          inspect.getsource(setjmp_wrap),inspect.getsource(setjmp_entries),inspect.getsource(is_setjmp_call),inspect.getsource(setjmp_frames),inspect.getsource(script_stack_retirement),
           V.digest(V.ROOT/'tools/pipeline/fast_functions.py'),fast_digest,hot_digest]+([shadow_digest] if shadow else [])+([dll]if dll else[]));cache=destination(V.ROOT/'build/cache/translation-cache/whole-game');hits=misses=0;invalidations=collections.Counter();results=[];bodies=[]
  for r in rows:
   a=r['address'];k=key([env,r]);meta=cache/(k+'.json');source=cache/(k+'.c');record=None

@@ -458,7 +458,7 @@ static inline void psychonauts_stack_probe_call(uint32_t va,void(*fn)(void)) {
         # and a build made with either can never be reused as a normal build.
         plant=os.environ.get("PSYCHONAUTS_PLANT_ERROR");plant=int(plant,0) if plant else None
         steps=os.environ.get("PSYCHONAUTS_RECORD_STEPS") is not None
-        from tools.pipeline.regenerate_game import is_setjmp_call,setjmp_entries,setjmp_wrap
+        from tools.pipeline.regenerate_game import is_setjmp_call,script_stack_retirement,setjmp_entries,setjmp_wrap
         from tools.validation import validate_real_function as RF
         setjmp_slots,setjmp_thunks=setjmp_entries(RF.verify_input()) if os.environ.get("PSYCHONAUTS_WHOLE_GAME") else (set(),set())
         # Calls are lifted through _lift_call, not lift_instruction.
@@ -469,6 +469,7 @@ static inline void psychonauts_stack_probe_call(uint32_t va,void(*fn)(void)) {
         lifter._lift_call=MethodType(setjmp_call,lifter)
         def checked(s,i):
             lines=instruction(s,i)
+            if setjmp_slots:lines=script_stack_retirement(i,lines)
             # Self-test of the checker: a deliberately wrong translation of one instruction.
             if plant==i.address:lines=[*lines,"g_eax ^= 1u; /* planted error: replay self-test */"]
             # Narrowing a mismatch: report the register state before every instruction.

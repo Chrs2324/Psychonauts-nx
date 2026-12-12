@@ -17,7 +17,11 @@
  * Contexts, not buffers. Each arming is one context, found again by the ten words it saved:
  * the game copies jmp_bufs whole and longjmps through the copies, and re-arms a buffer while a
  * copy of its earlier context is still to be used (longjmp reads only the contents). A newer
- * context with the same words supersedes an older one.
+ * context with the same words supersedes an older one. The translated function retires its
+ * active contexts when it returns. Suspended contexts survive unrelated calls until their
+ * stack resumes or the game retires that stack. The engine also publishes a scheduler buffer
+ * that survives its issuing call. A later call at the same site and depth supplies the live
+ * native target for that copy, while the guest still restores the original saved words.
  *
  * Script coroutines. The game runs Lua script threads on stacks of their own: a scheduler
  * arms a context, moves ESP into a block of the script object and calls the script; a yield
@@ -31,8 +35,7 @@
  * different depth is refused.
  *
  * Fail-closed cases, reported to the caller instead of guessed:
- *   - no context with the buffer's contents (never armed through a wrapped call site, or
- *     forgotten);
+ *   - no live or suspended context with the buffer's contents;
  *   - the guest frame that called setjmp has already returned (judged by the guest stack
  *     pointer, or by the host frame while the guest runs on a stack of its own), another
  *     host thread armed it, or a saved stretch cannot be put back at the resumer's depth;
@@ -54,6 +57,9 @@
  * every address counts as the main stack, and only the guest stack pointer decides liveness. */
 #ifndef NONLOCAL_ON_MAIN_STACK
 #define NONLOCAL_ON_MAIN_STACK(address) ((void)(address), 1)
+#endif
+#ifndef NONLOCAL_CAPACITY_STOP
+#define NONLOCAL_CAPACITY_STOP() exit(91)
 #endif
 
 enum {
@@ -78,10 +84,7 @@ typedef struct {
     uintptr_t site; /* the call site that armed the context the frames were saved under */
 } nonlocal_stretch;
 
-/* The fields every scan reads, kept together (about 56 bytes a slot): in gameplay all 1,024 slots
- * stay armed and each setjmp and longjmp scans them several times (about 90 calls a frame in
- * Basic Braining, 2026-12-04), so the saved words and native context, which only the slot found is
- * read for, live apart in nonlocal_cold (the scans read 300 KB a time with them inline). */
+/* Keep the saved words and native context apart from the fields read by the slot scans. */
 static struct {
     uint32_t buffer;        /* guest jmp_buf it was armed for; 0 for a free slot */
     int filled;             /* words holds what _setjmp3 saved */
@@ -91,12 +94,19 @@ static struct {
     uintptr_t site;         /* host return address of recomp_setjmp_slot: which call site armed it */
     pthread_t thread;       /* the host thread that armed it */
     nonlocal_stretch *stretch; /* its host frames, saved; NULL while they are live on the stack */
-    uint64_t used;          /* when last armed or jumped to; the least recent slot is reused */
+    uint64_t used;          /* when last armed or jumped to */
 } nonlocal_slots[NONLOCAL_SLOTS];
 static struct {
     uint32_t words[10];
     jmp_buf native;
 } nonlocal_cold[NONLOCAL_SLOTS];
+#ifdef NONLOCAL_PUBLISHED_BUFFER
+static struct {
+    uint32_t words[10];
+    uintptr_t frame, site;
+    pthread_t thread;
+} nonlocal_published;
+#endif
 static uint32_t nonlocal_words_hash(const uint32_t words[10]) {
     uint32_t h = 2166136261u;
     for (unsigned i = 0; i < 10; i++) h = (h ^ words[i]) * 16777619u;
@@ -107,11 +117,10 @@ static uint32_t nonlocal_words_hash(const uint32_t words[10]) {
  * setjmp and longjmp, a few percent of the game thread in gameplay, 2026-11-29). */
 static unsigned nonlocal_high;
 static uint64_t nonlocal_clock;
-/* Indexes over the slots, so the searches below need not scan all 1,024 (they all stay armed in
- * gameplay). Each gives exactly the slot the scan over [0, nonlocal_high) gave:
+/* Indexes over the slots:
  *   - armed: a bit per slot with a nonzero buffer, for the first free slot;
- *   - the armed slots in order of `used` (unique: a clock), oldest first: the least recently used
- *     slot is the head, and a search for the most recent slot that matches walks back from the tail;
+ *   - the armed slots in order of `used` (unique: a clock), oldest first; a search for the most
+ *     recent slot that matches walks back from the tail;
  *   - the filled slots by the hash of their words, for the slots holding given words. */
 enum { NONLOCAL_NONE = 0xffff, NONLOCAL_BUCKETS = 1024 };
 static uint64_t nonlocal_armed[NONLOCAL_SLOTS / 64];
@@ -184,6 +193,74 @@ static void nonlocal_live_note(unsigned slot) {
     else nonlocal_live[slot / 64] &= ~(1ull << (slot % 64));
 }
 
+#ifdef NONLOCAL_PUBLISHED_BUFFER
+/* The game copies a scheduler's buffer here before switching to the script stack. Keep the
+ * exact guest record after the scheduler returns. Its old native jmp_buf has expired. */
+static void nonlocal_remember_published(unsigned slot) {
+    const uint32_t *words = nonlocal_cold[slot].words;
+    if (words[4] != MEM32(NONLOCAL_PUBLISHED_BUFFER + 16) ||
+        words[5] != MEM32(NONLOCAL_PUBLISHED_BUFFER + 20)) return;
+    for (unsigned i = 0; i < 10; i++)
+        if (words[i] != MEM32(NONLOCAL_PUBLISHED_BUFFER + 4u * i)) return;
+    memcpy(nonlocal_published.words, words, sizeof nonlocal_published.words);
+    nonlocal_published.frame = nonlocal_slots[slot].native_frame;
+    nonlocal_published.site = nonlocal_slots[slot].site;
+    nonlocal_published.thread = nonlocal_slots[slot].thread;
+}
+
+static unsigned nonlocal_published_target(const uint32_t words[10], uintptr_t cfa, pthread_t self) {
+    if (nonlocal_published.frame < cfa || !pthread_equal(nonlocal_published.thread, self) ||
+        memcmp(words, nonlocal_published.words, sizeof nonlocal_published.words)) return NONLOCAL_SLOTS;
+    for (uint16_t i = nonlocal_tail; i != NONLOCAL_NONE; i = nonlocal_prev[i]) {
+        if (nonlocal_slots[i].filled && !nonlocal_slots[i].stretch &&
+            nonlocal_slots[i].native_frame == nonlocal_published.frame &&
+            nonlocal_slots[i].site == nonlocal_published.site &&
+            pthread_equal(nonlocal_slots[i].thread, self) && nonlocal_slots[i].guest_sp == words[4] &&
+            nonlocal_cold[i].words[0] == words[0] && nonlocal_cold[i].words[5] == words[5]) return i;
+    }
+    return NONLOCAL_SLOTS;
+}
+#endif
+
+static int nonlocal_live_inside(unsigned i, uintptr_t low, uintptr_t high, pthread_t self);
+
+/* Called at a return from a translated function that contains a wrapped _setjmp3. The CFA is
+ * its native stack position, as at the arming call. A suspended script may use those same
+ * native addresses, so retire only the active contexts on this thread. */
+__attribute__((noinline)) void recomp_setjmp_leave(void) {
+    const uintptr_t frame = (uintptr_t)__builtin_dwarf_cfa();
+    const pthread_t self = pthread_self();
+    for (uint16_t i = nonlocal_head, next; i != NONLOCAL_NONE; i = next) {
+        next = nonlocal_next[i];
+        if (!nonlocal_live_inside(i, frame, frame + 1u, self)) continue;
+#ifdef NONLOCAL_PUBLISHED_BUFFER
+        nonlocal_remember_published(i);
+#endif
+        nonlocal_release(i);
+    }
+}
+
+/* A retired guest stack cannot be resumed. Use the saved stack pointer rather than the original
+ * buffer address, since the guest can copy that buffer out of its original allocation. */
+static unsigned nonlocal_release_stack(uint32_t address, uint32_t size, int suspended_only) {
+    unsigned released = 0;
+    for (uint16_t i = nonlocal_head, next; i != NONLOCAL_NONE; i = next) {
+        next = nonlocal_next[i];
+        if (nonlocal_slots[i].guest_sp - address < size && (!suspended_only || nonlocal_slots[i].stretch)) {
+            nonlocal_release(i);
+            released++;
+        }
+    }
+    return released;
+}
+
+/* The game's script pool may recycle a stack without freeing the allocation. The original reset
+ * abandons suspended frames. Frames still executing retire at their own return or unwind. */
+static uint64_t nonlocal_pool_released;
+void recomp_script_stack_retired(uint32_t address, uint32_t size) {
+    nonlocal_pool_released += nonlocal_release_stack(address, size, 1);
+}
+
 /* Called by generated code at a _setjmp3 call site, with the guest buffer address. The
  * guest stack pointer then points at the first argument; inside the call it will be four
  * bytes lower, at the return address, which is what _setjmp3 saves. */
@@ -192,18 +269,15 @@ __attribute__((noinline)) jmp_buf *recomp_setjmp_slot(uint32_t buffer) {
     /* The caller's stack pointer at this call: the frame setjmp returns into. Kept out of line
      * so this is always the caller's, never an inlined frame's. */
     const uintptr_t frame = (uintptr_t)__builtin_dwarf_cfa();
-    /* The first slot below nonlocal_high with no buffer; else the first never-used slot; else the
-     * least recently used one (all armed: the head of the order). */
-    unsigned slot = 0, found = 0;
-    for (unsigned w = 0; w * 64u < nonlocal_high && !found; w++) {
+    unsigned slot = NONLOCAL_SLOTS;
+    for (unsigned w = 0; w < NONLOCAL_SLOTS / 64; w++) {
         const uint64_t free_bits = ~nonlocal_armed[w];
         if (free_bits) {
-            const unsigned i = w * 64u + (unsigned)__builtin_ctzll(free_bits);
-            if (i < nonlocal_high) { slot = i; found = 1; }
+            slot = w * 64u + (unsigned)__builtin_ctzll(free_bits);
+            break;
         }
     }
-    if (!found && nonlocal_high < NONLOCAL_SLOTS) slot = nonlocal_high; /* the first never-used slot */
-    else if (!found) slot = nonlocal_head;
+    if (slot == NONLOCAL_SLOTS) NONLOCAL_CAPACITY_STOP();
     if (slot >= nonlocal_high) nonlocal_high = slot + 1u;
     nonlocal_release(slot);
     nonlocal_slots[slot].buffer = buffer;
@@ -329,16 +403,20 @@ static nonlocal_status guest_longjmp(uint32_t buffer, uint32_t value, void (*bef
     if (words[8] != NONLOCAL_COOKIE || words[9] != 0u) return NONLOCAL_BAD_BUFFER;
     unsigned slot = NONLOCAL_SLOTS;
     const pthread_t self = pthread_self();
+    const uintptr_t cfa = (uintptr_t)__builtin_dwarf_cfa();
     const uint32_t hash = nonlocal_words_hash(words);
     if (nonlocal_buckets_ready) /* every filled slot is in its bucket: the most recent match */
         for (uint16_t i = nonlocal_bucket[hash % NONLOCAL_BUCKETS]; i != NONLOCAL_NONE; i = nonlocal_chain[i])
             if (nonlocal_slots[i].filled && nonlocal_slots[i].words_hash == hash && !memcmp(nonlocal_cold[i].words, words, sizeof words) &&
                 (slot == NONLOCAL_SLOTS || nonlocal_slots[i].used > nonlocal_slots[slot].used))
                 slot = i;
+#ifdef NONLOCAL_PUBLISHED_BUFFER
+    if (slot == NONLOCAL_SLOTS && buffer == NONLOCAL_PUBLISHED_BUFFER)
+        slot = nonlocal_published_target(words, cfa, self);
+#endif
     if (slot == NONLOCAL_SLOTS) return NONLOCAL_NOT_ARMED;
     if (words[4] != nonlocal_slots[slot].guest_sp || !pthread_equal(nonlocal_slots[slot].thread, self))
         return NONLOCAL_FRAME_GONE;
-    const uintptr_t cfa = (uintptr_t)__builtin_dwarf_cfa();
     nonlocal_stretch *stretch = nonlocal_slots[slot].stretch;
     if (stretch) {
         /* Saved frames: the resumer must stand where the frame above them stood, which is
@@ -367,14 +445,16 @@ static nonlocal_status guest_longjmp(uint32_t buffer, uint32_t value, void (*bef
         if (!other_stack || cfa > nonlocal_slots[slot].native_frame) return NONLOCAL_FRAME_GONE;
     }
     if (words[6] != MEM32(g_fs_base)) return NONLOCAL_NEEDS_UNWIND;
-    /* The jump unwinds the host frames between here and the target: keep them for the contexts
-     * they armed. Putting a stretch back overwrites the frames below its top, and the contexts
-     * armed there go with them. */
+    /* An ordinary main-stack unwind discards the frames it leaves. Restoring a suspended stack
+     * invalidates the frames in the overwritten range. A switch away from a coroutine saves its
+     * frames for a later resume. */
     const uintptr_t here = nonlocal_stack_here();
-    if (!stretch && !nonlocal_save(here, nonlocal_slots[slot].native_frame, nonlocal_slots[slot].site)) return NONLOCAL_FRAME_GONE;
-    if (stretch) {
-        NONLOCAL_FOR_LIVE(i, if (i != slot && nonlocal_slots[i].stretch != stretch && nonlocal_live_inside(i, here, stretch->high, self))
-                nonlocal_release(i);)
+    if (stretch || (NONLOCAL_ON_MAIN_STACK(g_esp) && NONLOCAL_ON_MAIN_STACK(words[4]))) {
+        const uintptr_t high = stretch ? stretch->high : nonlocal_slots[slot].native_frame;
+        NONLOCAL_FOR_LIVE(i,
+            if (i != slot && nonlocal_live_inside(i, here, high, self)) nonlocal_release(i);)
+    } else if (!nonlocal_save(here, nonlocal_slots[slot].native_frame, nonlocal_slots[slot].site)) {
+        return NONLOCAL_FRAME_GONE;
     }
     g_ebp = words[0];
     g_seh_ebp = words[0];
@@ -396,9 +476,10 @@ static nonlocal_status guest_longjmp(uint32_t buffer, uint32_t value, void (*bef
             if (jumps % 2000u == 0) {
                 unsigned filled = 0, armed = 0;
                 for (unsigned i = 0; i < nonlocal_high; i++) { filled += nonlocal_slots[i].filled != 0; armed += nonlocal_slots[i].buffer != 0; }
-                fprintf(stderr, "nonlocal: %llu jumps, slots high %u, armed %u, filled %u, setjmps %llu, saved %llu KB, restored %llu KB\n",
+                fprintf(stderr, "nonlocal: %llu jumps, slots high %u, armed %u, filled %u, setjmps %llu, saved %llu KB, restored %llu KB, retired by pool %llu\n",
                         (unsigned long long)jumps, nonlocal_high, armed, filled, (unsigned long long)nonlocal_clock,
-                        (unsigned long long)(saved_bytes >> 10), (unsigned long long)(restored_bytes >> 10));
+                        (unsigned long long)(saved_bytes >> 10), (unsigned long long)(restored_bytes >> 10),
+                        (unsigned long long)nonlocal_pool_released);
             }
         }
     }
