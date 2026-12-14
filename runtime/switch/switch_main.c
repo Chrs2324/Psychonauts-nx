@@ -285,12 +285,21 @@ void psychonauts_progress_file(const char *name) {
     progress_files++;
 }
 static void progress_line(void) {
-    char host[256];
+    char host[384];
     psych_d9_host_progress(host, sizeof host);
     const u64 ms = armTicksToNs(armGetSystemTick() - stage_started) / 1000000ull;
-    fprintf(stderr, "progress at %llu.%llu s: %u game file opens (last %s); last import %08X; %s\n",
+    /* Memory (0.5.9-fix1): the process's use, and the C heap the game's memory and the GPU's
+     * buffers both come from, with what is free inside it, to tell exhaustion from fragmentation. */
+    u64 total = 0, used = 0;
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    const struct mallinfo heap = mallinfo();
+    fprintf(stderr, "progress at %llu.%llu s: %u game file opens (last %s); last import %08X; %s; "
+            "memory %llu of %llu MiB used, C heap %u MiB with %u MiB free in it\n",
             (unsigned long long)(ms / 1000), (unsigned long long)(ms % 1000 / 100), progress_files,
-            progress_files ? progress_names[progress_slot] : "none", psychonauts_progress_import(), host);
+            progress_files ? progress_names[progress_slot] : "none", psychonauts_progress_import(), host,
+            (unsigned long long)(used >> 20), (unsigned long long)(total >> 20),
+            (unsigned)((size_t)heap.arena >> 20), (unsigned)((size_t)heap.fordblks >> 20));
 }
 
 /* Horizon does not share a core between threads of one priority by time slices: a thread runs

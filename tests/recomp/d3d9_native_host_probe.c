@@ -436,6 +436,60 @@ static int budget_checks(void) {
     puts("passed budgets");
     return 0;
 }
+
+/* Built with small uniform segments (UNIFORM_SEGMENT_BYTES): 1,000 passes over a grid of 8x6
+ * cells of 8x8 pixels, each cell a draw whose colour comes from vertex constant c0, so the ring
+ * wraps many times while earlier draws may still be read. The shader reads c255 (zero) too, so
+ * each changed draw writes all 256 constants, 4 KiB: with a 16-byte offset alignment (llvmpipe)
+ * the c0 block alone would not lap the ring. Cells 2k and 2k+1 share a colour in each pass, so
+ * every other draw reuses its bound blocks. Presents after every 100 passes; the test checks the
+ * last (frame 9) against the colours of the last pass, cell_colour(cell, 999). */
+static const uint32_t constant_vs[] = {0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000,        /* dcl_position v0 */
+                                       0x02000001, 0xc00f0000, 0x90e40000,                    /* mov oPos, v0 */
+                                       0x02000001, 0x800f0000, 0xa0e400ff,                    /* mov r0, c255 */
+                                       0x03000002, 0xd00f0000, 0xa0e40000, 0x80e40000, 0xffff}; /* add oD0, c0, r0 */
+static const uint32_t colour_ps[] = {0xffff0101, 0x00000001, 0x800f0000, 0x90e40000, 0xffff}; /* mov r0, v0 */
+
+static void cell_colour(unsigned cell, unsigned pass, uint32_t out[4]) {
+    const unsigned k = cell / 2u;
+    const float rgb[3] = {(float)((k * 37u + pass * 11u) & 255u) / 255.0f, (float)((k * 91u + pass * 3u) & 255u) / 255.0f,
+                          (float)((k * 53u + pass * 7u + 128u) & 255u) / 255.0f};
+    for (unsigned i = 0; i < 3; i++) memcpy(&out[i], &rgb[i], 4);
+    const float one = 1.0f;
+    memcpy(&out[3], &one, 4);
+}
+
+static int uniform_ring_checks(void) {
+    const uint32_t window = psych_d9_host_request(PSYCH_D9_OP_WINDOW_CREATE, 64, 48, "uniform ring probe");
+    CHECK(window && psych_d9_host_request(PSYCH_D9_OP_DEVICE_CREATE, 64, 48, NULL) == window);
+    const DrawVertex vertices[4] = {{-1, 1, 0, 0, 0, 0}, {1, 1, 0, 0, 1, 0}, {-1, -1, 0, 0, 0, 1}, {1, -1, 0, 0, 1, 1}};
+    const uint32_t buffer = psych_d9_host_request(PSYCH_D9_OP_BUFFER_CREATE, sizeof vertices, 3, NULL);
+    CHECK(buffer && psych_d9_host_transfer(PSYCH_D9_OP_BUFFER_UPLOAD, buffer, 0, vertices, sizeof vertices) == 1);
+    const uint32_t vs = psych_d9_host_transfer(PSYCH_D9_OP_SHADER_CREATE, 0, 0, constant_vs, sizeof constant_vs);
+    const uint32_t ps = psych_d9_host_transfer(PSYCH_D9_OP_SHADER_CREATE, 0, 0, colour_ps, sizeof colour_ps);
+    CHECK(vs && ps);
+    static PsychD9Draw d;
+    draw_defaults(&d);
+    d.vertex_shader = vs;
+    d.pixel_shader = ps;
+    d.stream[0].buffer = buffer;
+    d.primitive = 5;
+    d.primitive_count = 2;
+    d.viewport[2] = d.viewport[3] = 8;
+    CHECK(psych_d9_host_clear(1, 0xff000000u, 1.0f, 0, 0, 0, 64, 48) == 1);
+    for (unsigned pass = 0; pass < 1000u; pass++) {
+        for (unsigned cell = 0; cell < 48u; cell++) {
+            d.viewport[0] = cell % 8u * 8u;
+            d.viewport[1] = cell / 8u * 8u;
+            cell_colour(cell, pass, d.vs_constants[0]);
+            CHECK(psych_d9_host_draw(&d) == 1);
+        }
+        if (pass % 100u == 99u) CHECK(psych_d9_host_present() == 1);
+    }
+    CHECK(psych_d9_host_request(PSYCH_D9_OP_WINDOW_DESTROY, 0, 0, NULL) == 1);
+    puts("passed uniform ring");
+    return 0;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -444,6 +498,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--glsl")) return print_glsl(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--render-queue")) return render_queue_checks();
     if (argc == 2 && !strcmp(argv[1], "--budgets")) return budget_checks();
+    if (argc == 2 && !strcmp(argv[1], "--uniform-ring")) return uniform_ring_checks();
 #else
     const int gpu = 0;
 #endif

@@ -139,6 +139,11 @@ typedef struct {
     void (*glDrawElementsBaseVertex)(uint32_t, int32_t, uint32_t, const void *, int32_t);
     void (*glPolygonOffset)(float, float);
     void (*glClipControl)(uint32_t, uint32_t); /* OpenGL 4.5 or ARB_clip_control; checked before use */
+    /* Sync objects (OpenGL 3.2) for the uniform ring; optional: without them the ring is
+     * re-specified at each wrap, as before 0.5.9-fix1. */
+    void *(*glFenceSync)(uint32_t, uint32_t);
+    uint32_t (*glClientWaitSync)(void *, uint32_t, uint64_t);
+    void (*glDeleteSync)(void *);
 } HostGl;
 
 typedef struct {
@@ -287,13 +292,34 @@ typedef struct {
 } DrawSamplerState;
 /* Uniform blocks at bindings 0..5 of the translated shaders come from one ring buffer: each
  * draw writes its blocks into unused ranges without waiting for the GPU and binds them with
- * glBindBufferRange; the whole ring is orphaned only when it wraps. Re-specifying a buffer per
- * block (four per draw) made the driver synchronise on every draw: about 10 presents per
- * second after the logo movie on the desktop. */
-#define UNIFORM_RING_BYTES (4u << 20)
+ * glBindBufferRange. Re-specifying a buffer per block (four per draw) made the driver
+ * synchronise on every draw: about 10 presents per second after the logo movie on the desktop.
+ *
+ * The ring's storage is made once and kept. It is split into segments: leaving a segment puts
+ * a fence after the last draw that read it, and entering a segment waits for the fence put
+ * there the time before, so no range is rewritten while the GPU may still read it. Up to
+ * 0.5.9-test3 the whole ring was orphaned (glBufferData) at every wrap: the Switch's driver
+ * (libdrm_nouveau nouveau_bo_new) then took a fresh 4 MiB from the C heap with memalign, which
+ * the game's own memory also comes from (guest_memory.h), and zeroed it, every time; after
+ * minutes of play one allocation failed and "draw: uniform buffer mapping failed" stopped the
+ * game (issue #4, rowing across the docks after 9 minutes). Orphaning is now only the fallback
+ * when fences are missing or fail. */
+#ifndef UNIFORM_SEGMENT_BYTES /* tests build with small segments to wrap often */
+#define UNIFORM_SEGMENT_BYTES (2u << 20)
+#endif
+#define UNIFORM_SEGMENTS 8u
+#define UNIFORM_RING_BYTES (UNIFORM_SEGMENTS * UNIFORM_SEGMENT_BYTES)
+_Static_assert(UNIFORM_SEGMENT_BYTES % 4096u == 0, "segments start aligned for any uniform offset alignment");
 static uint32_t uniform_ring;
 static size_t uniform_ring_used, uniform_ring_alignment;
+static unsigned uniform_segment;                 /* the segment uniform_ring_used is in */
+static void *uniform_fences[UNIFORM_SEGMENTS];   /* after the last draw that read each segment */
+static uint32_t uniform_unfenced;                /* segments left without a fence (glFenceSync failed) */
 static int uniform_cache_valid;
+#ifndef PSYCH_D3D9_NO_GPU
+/* For the log: waits for the GPU at a segment, storage re-specified, draws skipped. */
+static unsigned uniform_waits, uniform_respecified, uniform_skipped;
+#endif
 static uint32_t draw_samplers[PSYCH_D9_DRAW_SAMPLERS];
 static DrawSamplerState draw_sampler_state[PSYCH_D9_DRAW_SAMPLERS];
 static int clip_control_checked, clip_control_supported;
@@ -418,6 +444,15 @@ static int load_gl(void) {
         void *address = psych_d9_context_proc("glClipControl");
         memcpy(&gl.glClipControl, &address, sizeof address);
     }
+    /* Optional: the uniform ring uses all three or none (uniform_fences_available). */
+    {
+        void *address = psych_d9_context_proc("glFenceSync");
+        memcpy(&gl.glFenceSync, &address, sizeof address);
+        address = psych_d9_context_proc("glClientWaitSync");
+        memcpy(&gl.glClientWaitSync, &address, sizeof address);
+        address = psych_d9_context_proc("glDeleteSync");
+        memcpy(&gl.glDeleteSync, &address, sizeof address);
+    }
     return complete;
 }
 
@@ -516,6 +551,12 @@ static void device_release(void) {
     }
     if (gpu) {
         if (draw_vertex_array) gl.glDeleteVertexArrays(1, &draw_vertex_array);
+        for (unsigned i = 0; i < UNIFORM_SEGMENTS; i++) {
+            if (uniform_fences[i] && gl.glDeleteSync) gl.glDeleteSync(uniform_fences[i]);
+            uniform_fences[i] = NULL;
+        }
+        uniform_unfenced = 0;
+        uniform_segment = 0;
         if (uniform_ring) gl.glDeleteBuffers(1, &uniform_ring);
         uniform_ring = 0;
         uniform_ring_used = uniform_ring_alignment = 0;
@@ -950,8 +991,10 @@ static uint32_t present_locked(void) {
 /* For the Switch entry's progress line (runtime/switch/switch_main.c), read from its log thread:
  * plain counters, so a line may mix two moments; it is a diagnosis, never a decision. */
 void psych_d9_host_progress(char *out, size_t size) {
-    snprintf(out, size, "%u frames presented; %u shaders made (%u compiled) in %.0f ms, %u programs linked in %.0f ms",
-             presented_frames, shaders_created, shaders_compiled, shader_milliseconds, programs_linked, link_milliseconds);
+    snprintf(out, size, "%u frames presented; %u shaders made (%u compiled) in %.0f ms, %u programs linked in %.0f ms; "
+             "uniform ring: %u waits, %u re-specified, %u draws skipped",
+             presented_frames, shaders_created, shaders_compiled, shader_milliseconds, programs_linked, link_milliseconds,
+             uniform_waits, uniform_respecified, uniform_skipped);
 }
 #endif
 
@@ -1622,6 +1665,11 @@ static uint32_t shader_release(uint32_t handle) {
 #define GL_MAP_INVALIDATE_RANGE_BIT 0x0004u
 #define GL_MAP_UNSYNCHRONIZED_BIT 0x0020u
 #define GL_STREAM_DRAW 0x88E0u
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117u
+#define GL_SYNC_FLUSH_COMMANDS_BIT 0x0001u
+#define GL_ALREADY_SIGNALED 0x911Au
+#define GL_CONDITION_SATISFIED 0x911Cu
+#define GL_WAIT_FAILED 0x911Du
 #define GL_FLOAT 0x1406u
 #define GL_TEXTURE0 0x84C0u
 #define GL_TEXTURE_MAG_FILTER 0x2800u
@@ -2102,6 +2150,7 @@ typedef struct {
     unsigned count;
     struct { unsigned binding; size_t at, size; } block[UNIFORM_BLOCKS];
 } UniformStage;
+_Static_assert(UNIFORM_SEGMENT_BYTES >= sizeof ((UniformStage *)0)->bytes, "a whole draw fits in one segment");
 
 static UniformStage uniform_stages[2];
 static unsigned uniform_stage_index;
@@ -2121,9 +2170,101 @@ static void *stage_block(unsigned binding, size_t size) {
     return stage->bytes + at;
 }
 
-static uint32_t upload_staged(void) {
+static int uniform_fences_available(void) {
+    return gl.glFenceSync && gl.glClientWaitSync && gl.glDeleteSync;
+}
+
+/* Clears the errors a failed uniform write left, so that the check at the next present does not
+ * stop the game for a draw that was recovered or skipped. Logged: they are the evidence. */
+static void uniform_clear_errors(const char *where) {
+    for (unsigned i = 0; i < 8u; i++) {
+        const uint32_t error = gl.glGetError();
+        if (!error) break;
+        fprintf(stderr, "graphics: uniform ring, %s: OpenGL error %04X\n", where, (unsigned)error);
+    }
+}
+
+/* Fresh storage for the whole ring, allocated by the driver; every fence is moot. Only a
+ * fallback: this is the allocation that failed after minutes of play when it ran every wrap. */
+static void uniform_respecify(void) {
+    gl.glBufferData(GL_UNIFORM_BUFFER, UNIFORM_RING_BYTES, NULL, GL_STREAM_DRAW);
+    for (unsigned i = 0; i < UNIFORM_SEGMENTS; i++) {
+        if (uniform_fences[i]) gl.glDeleteSync(uniform_fences[i]);
+        uniform_fences[i] = NULL;
+    }
+    uniform_unfenced = 0;
+    uniform_respecified++;
+}
+
+/* Waits until the GPU has passed a fence: 1, or 0 when the wait failed or took over 5 s. */
+static int uniform_wait(void *fence) {
+    uint32_t result = gl.glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+    if (result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED) return 1;
+    if (result == GL_WAIT_FAILED) return 0;
+    uniform_waits++;
+    for (unsigned i = 0; i < 50u; i++) {
+        result = gl.glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 100000000u);
+        if (result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED) return 1;
+        if (result == GL_WAIT_FAILED) return 0;
+    }
+    return 0;
+}
+
+/* Moves the ring to the start of the next segment, once the GPU has read what was there. */
+static void uniform_next_segment(void) {
+    const unsigned next = (uniform_segment + 1u) % UNIFORM_SEGMENTS;
+    if (uniform_fences_available()) {
+        /* After every draw so far: all that read the segment being left. */
+        void *done = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (uniform_fences[uniform_segment]) gl.glDeleteSync(uniform_fences[uniform_segment]);
+        uniform_fences[uniform_segment] = done;
+        if (!done) uniform_unfenced |= 1u << uniform_segment;
+        void *fence = uniform_fences[next];
+        uniform_fences[next] = NULL;
+        /* Never written, or written and fenced: free once the fence has passed. */
+        int ready = !(uniform_unfenced & (1u << next));
+        if (fence) {
+            ready = uniform_wait(fence);
+            gl.glDeleteSync(fence);
+        }
+        if (!ready) {
+            uniform_clear_errors("fence");
+            uniform_respecify();
+        }
+    } else if (!next) {
+        uniform_respecify(); /* no fences: the behaviour before 0.5.9-fix1, once a lap */
+    }
+    uniform_segment = next;
+    uniform_ring_used = (size_t)next * UNIFORM_SEGMENT_BYTES;
+}
+
+/* Writes the changed blocks at `offset` and binds them. 0 when the driver gave no mapping or lost
+ * the data; nothing is bound then. */
+static int uniform_write(const UniformStage *stage, unsigned changed, size_t offset, size_t bytes,
+                         const size_t *changed_at) {
+    unsigned char *target = gl.glMapBufferRange(GL_UNIFORM_BUFFER, (intptr_t)offset, (intptr_t)bytes,
+        GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    if (!target) return 0;
+    for (unsigned i = 0; i < stage->count; i++) {
+        if (!(changed & (1u << i))) continue;
+        memcpy(target + changed_at[i], stage->bytes + stage->block[i].at, stage->block[i].size);
+    }
+    if (!gl.glUnmapBuffer(GL_UNIFORM_BUFFER)) return 0;
+    for (unsigned i = 0; i < stage->count; i++) {
+        if (!(changed & (1u << i))) continue;
+        gl.glBindBufferRange(GL_UNIFORM_BUFFER, stage->block[i].binding, uniform_ring,
+                             (intptr_t)(offset + changed_at[i]), (intptr_t)stage->block[i].size);
+    }
+    return 1;
+}
+
+/* Binds the draw's uniform blocks: 1, or 0 when the draw must be skipped because the driver took
+ * its constants neither in the ring nor in fresh storage (logged). A skipped draw leaves one
+ * object out of one frame; refusing it stopped the game. */
+static int upload_staged(void) {
     const UniformStage *stage = &uniform_stages[uniform_stage_index];
     const UniformStage *previous = &uniform_stages[uniform_stage_index ^ 1u];
+    const unsigned all = (1u << stage->count) - 1u;
     size_t changed_at[UNIFORM_BLOCKS];
     unsigned changed = 0;
     size_t bytes = 0;
@@ -2141,29 +2282,31 @@ static uint32_t upload_staged(void) {
     if (changed) {
         gl.glBindBuffer(GL_UNIFORM_BUFFER, uniform_ring);
         size_t offset = align_uniform(uniform_ring_used);
-        if (offset + bytes > UNIFORM_RING_BYTES) {
-            /* New storage loses every cached range. Rebind all blocks for this draw. */
-            gl.glBufferData(GL_UNIFORM_BUFFER, UNIFORM_RING_BYTES, NULL, GL_STREAM_DRAW);
-            changed = (1u << stage->count) - 1u;
-            offset = 0;
+        if (offset + bytes > (size_t)(uniform_segment + 1u) * UNIFORM_SEGMENT_BYTES) {
+            /* Every bound range lies in the current segment, which may be rewritten once it is
+             * left: bind all blocks anew in the next one. */
+            uniform_next_segment();
+            changed = all;
+            offset = uniform_ring_used;
             bytes = stage->used;
             for (unsigned i = 0; i < stage->count; i++) changed_at[i] = stage->block[i].at;
         }
-        /* Each range is written once per storage. Earlier draws can still read their ranges. */
-        unsigned char *target = gl.glMapBufferRange(GL_UNIFORM_BUFFER, (intptr_t)offset, (intptr_t)bytes,
-            GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-        if (!target) return refuse("draw: uniform buffer mapping failed");
-        for (unsigned i = 0; i < stage->count; i++) {
-            if (!(changed & (1u << i))) continue;
-            memcpy(target + changed_at[i], stage->bytes + stage->block[i].at, stage->block[i].size);
+        if (!uniform_write(stage, changed, offset, bytes, changed_at)) {
+            uniform_clear_errors("write");
+            uniform_respecify();
+            changed = all;
+            offset = (size_t)uniform_segment * UNIFORM_SEGMENT_BYTES;
+            bytes = stage->used;
+            for (unsigned i = 0; i < stage->count; i++) changed_at[i] = stage->block[i].at;
+            if (!uniform_write(stage, changed, offset, bytes, changed_at)) {
+                uniform_clear_errors("write to fresh storage");
+                if (!(uniform_skipped++ & 1023u))
+                    fprintf(stderr, "graphics: the driver took no uniform data; %u draws skipped so far\n", uniform_skipped);
+                uniform_cache_valid = 0; /* the next draw writes and binds every block */
+                return 0;
+            }
         }
-        if (!gl.glUnmapBuffer(GL_UNIFORM_BUFFER)) return refuse("draw: uniform buffer data lost");
-        for (unsigned i = 0; i < stage->count; i++) {
-            if (!(changed & (1u << i))) continue;
-            gl.glBindBufferRange(GL_UNIFORM_BUFFER, stage->block[i].binding, uniform_ring,
-                                 (intptr_t)(offset + changed_at[i]), (intptr_t)stage->block[i].size);
-            writes++;
-        }
+        writes = (unsigned)__builtin_popcount(changed);
         uniform_ring_used = offset + bytes;
     }
     if (profile_on > 0) {
@@ -2302,6 +2445,7 @@ static uint32_t draw_gl(const PsychD9Draw *d, const DrawPlan *plan) {
         gl.glBindBuffer(GL_UNIFORM_BUFFER, uniform_ring);
         gl.glBufferData(GL_UNIFORM_BUFFER, UNIFORM_RING_BYTES, NULL, GL_STREAM_DRAW);
         uniform_ring_used = 0;
+        uniform_segment = 0;
         gl.glGenSamplers((int32_t)PSYCH_D9_DRAW_SAMPLERS, draw_samplers);
         gl.glBindVertexArray(draw_vertex_array);
         gl.glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
@@ -2348,7 +2492,7 @@ static uint32_t draw_gl(const PsychD9Draw *d, const DrawPlan *plan) {
     memcpy(stage_block(3, sizeof pixel_block), &pixel_block, sizeof pixel_block);
     upload_flow(4, plan->vertex->info);
     upload_flow(5, plan->pixel->info);
-    if (!upload_staged()) return 0;
+    if (!upload_staged()) return 1; /* skipped, and logged: the driver took no uniform data */
     mark = profile_mark(PROFILE_UNIFORMS, mark);
     /* The draw VAO is private. Keep its pointers while the same guest
      * buffer and layout are live, even when a shader disables a register. */
