@@ -33,6 +33,8 @@ def inventory():
 # The Switch toolchain: devkitA64, libnx and the Switch portlibs, extracted from the pinned
 # devkitpro/devkita64 image by tools/switch/extract_toolchain.sh (ignored, under build/).
 SWITCH_TOOLCHAIN=V.ROOT/"build/devkitpro"
+# Mesa with the shader cache, made by tools/switch/build_mesa.sh (optional).
+SWITCH_MESA=SWITCH_TOOLCHAIN.parent/"mesa-switch/lib"
 # The Switch's fast build checks only the stack pointer after each call
 # (runtime/switch/stack_check/recomp_types.h); PSYNX_SWITCH_ABI_CHECK=full keeps the translator's
 # full check (the checked build, tools/switch/build_game.py --full-abi-check).
@@ -121,7 +123,10 @@ def target_settings(target):
         pgo_c,pgo_l=pgo_flags()
         cflags=[*SWITCH_FLAGS,*FAST_FUNCTIONS,*switch_abi_flags(),*pgo_c,"-isystem",str(libnx/"include"),"-isystem",str(portlibs/"include"),
                 "-Wno-error=int-conversion"]
-        ldflags=["-specs="+str(libnx/"switch.specs"),*SWITCH_FLAGS[:4],*pgo_l,"-L",str(libnx/"lib"),"-L",str(portlibs/"lib")]
+        # Mesa rebuilt with its shader cache (tools/switch/build_mesa.sh) is searched before the
+        # toolchain's stock Mesa; without it the stock one is linked and every start compiles.
+        mesa=["-L",str(SWITCH_MESA)] if (SWITCH_MESA/"libEGL.a").exists() else []
+        ldflags=["-specs="+str(libnx/"switch.specs"),*SWITCH_FLAGS[:4],*pgo_l,*mesa,"-L",str(libnx/"lib"),"-L",str(portlibs/"lib")]
         return str(compiler),cflags,ldflags,[]
     if target=="native":
         compiler=shutil.which("gcc")

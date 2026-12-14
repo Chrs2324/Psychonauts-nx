@@ -17,6 +17,7 @@
 #include <string.h>
 #include <time.h>
 #include "../guest/host_thread.h"
+#include "shader_store.h"
 #ifndef PSYCH_D3D9_NO_GPU
 #include "d3d9_shader_glsl.h"
 #endif
@@ -687,6 +688,13 @@ static void startup_screen(void) {
         gl.glClearColor(0.72f, 0.66f, 0.60f, 1.0f);
         for (unsigned i = 0; i < sizeof startup_notice / sizeof *startup_notice; ++i)
             startup_text(startup_notice[i], width, y - 4 * scale - (int32_t)(i + 1) * 11 * small, small);
+        /* An empty shader cache: this start compiles what later starts read back. */
+        PsynxShaderStoreStats store;
+        psynx_shader_store_stats(&store);
+        if (store.open && !store.items) {
+            gl.glClearColor(0.96f, 0.91f, 0.85f, 1.0f);
+            startup_text("FIRST START: PREPARING SHADERS. THIS IS DONE ONCE.", width, y + 7 * scale + 11 * small, small);
+        }
     }
     gl.glDisable(GL_SCISSOR_TEST);
     gl.glScissor(0, 0, (int32_t)width, (int32_t)height);
@@ -991,15 +999,25 @@ static uint32_t present_locked(void) {
 /* For the Switch entry's progress line (runtime/switch/switch_main.c), read from its log thread:
  * plain counters, so a line may mix two moments; it is a diagnosis, never a decision. */
 void psych_d9_host_progress(char *out, size_t size) {
+    PsynxShaderStoreStats store;
+    psynx_shader_store_stats(&store);
     snprintf(out, size, "%u frames presented; %u shaders made (%u compiled) in %.0f ms, %u programs linked in %.0f ms; "
-             "uniform ring: %u waits, %u re-specified, %u draws skipped",
+             "uniform ring: %u waits, %u re-specified, %u draws skipped; shader cache: %s%u items, %u of %u looked up found, %u added",
              presented_frames, shaders_created, shaders_compiled, shader_milliseconds, programs_linked, link_milliseconds,
-             uniform_waits, uniform_respecified, uniform_skipped);
+             uniform_waits, uniform_respecified, uniform_skipped, store.open ? "" : "off, ", store.items, store.found,
+             store.lookups, store.added);
 }
+#endif
+
+#ifndef PSYCH_D3D9_NO_GPU
+static void warmup_finish(void);
 #endif
 
 static uint32_t present_entry(void) {
     uint32_t result;
+#ifndef PSYCH_D3D9_NO_GPU
+    if (!presented_frames && psych_d9_platform_has_gpu()) warmup_finish();
+#endif
     pthread_mutex_lock(&host_lock);
     if (!host_device) result = refuse("no device");
     else if (!psych_d9_context_acquire()) result = refuse("context held by another thread");
@@ -2080,6 +2098,8 @@ static uint32_t pixel_shader_for(HostStage *pixel, uint32_t cubes) {
     return name;
 }
 
+static void warm_learn(const HostStage *vertex, const HostStage *pixel, uint32_t cubes);
+
 /* The linked program for a stage pair and cube mask, made on first use. */
 static uint32_t program_for(const HostStage *vertex, HostStage *pixel, uint32_t cubes) {
     static uint16_t recent[256];
@@ -2130,6 +2150,7 @@ static uint32_t program_for(const HostStage *vertex, HostStage *pixel, uint32_t 
     }
     *free_row = (HostProgram){vertex->handle, pixel->handle, cubes, name};
     recent[key] = (uint16_t)(free_row - programs);
+    if (!vertex->ffp && !pixel->ffp) warm_learn(vertex, pixel, cubes);
     /* PSYNX_PROGRAM_TRACE=1: every program made, in the form d3d9_warmup.h is generated from
      * (tools/graphics/warmup_pairs.py). */
     static int trace = -1;
@@ -2847,6 +2868,90 @@ static int render_spin(void) {
 #include "d3d9_warmup.h"
 #define STARTUP_PROGRAM_COUNT (sizeof startup_programs / sizeof startup_programs[0])
 
+/* The programs prepared ahead of use: the pairs of d3d9_warmup.h (seen over the game's levels),
+ * then every programmable pair this console has made before, which program_for appends to
+ * PSYNX_SHADER_CACHE_DIR/programs-1.txt the first time it links one (the Switch entry sets the
+ * folder, next to the shader cache). With the shader cache, each is read back instead of
+ * compiled, so the whole list is ready before the game's first frame (warmup_finish). At most
+ * WARM_LIMIT: room stays in the program table for fixed-function and new pairs. */
+typedef struct {
+    uint32_t vertex, pixel, cubes;
+    uint64_t vertex_hash, pixel_hash;
+} WarmPair;
+#define WARM_LIMIT (PROGRAM_LIMIT * 3u / 4u)
+static WarmPair *warm_pairs;
+static size_t warm_count, warm_capacity;
+static int warm_ready;
+static FILE *warm_file;
+
+static int warm_known(uint64_t vertex_hash, uint64_t pixel_hash, uint32_t cubes) {
+    for (size_t i = 0; i < warm_count; i++)
+        if (warm_pairs[i].vertex_hash == vertex_hash && warm_pairs[i].pixel_hash == pixel_hash && warm_pairs[i].cubes == cubes)
+            return 1;
+    return 0;
+}
+
+static int warm_add(const WarmPair *pair) {
+    if (warm_known(pair->vertex_hash, pair->pixel_hash, pair->cubes)) return 1;
+    if (warm_count == warm_capacity) {
+        const size_t capacity = warm_capacity ? warm_capacity * 2u : 256u;
+        WarmPair *bigger = realloc(warm_pairs, capacity * sizeof *bigger);
+        if (!bigger) return 0;
+        warm_pairs = bigger;
+        warm_capacity = capacity;
+    }
+    warm_pairs[warm_count++] = *pair;
+    return 1;
+}
+
+/* Builds the list once (render worker, or the game's thread without it). */
+static void warm_prepare(void) {
+    if (warm_ready) return;
+    warm_ready = 1;
+    for (size_t i = 0; i < STARTUP_PROGRAM_COUNT; i++) {
+        const WarmPair pair = {startup_programs[i].vertex, startup_programs[i].pixel, startup_programs[i].cubes,
+                               startup_programs[i].vertex_hash, startup_programs[i].pixel_hash};
+        warm_add(&pair);
+    }
+    const char *folder = getenv("PSYNX_SHADER_CACHE_DIR");
+    if (!folder || !*folder) return;
+    char path[1024];
+    if (snprintf(path, sizeof path, "%s/programs-1.txt", folder) >= (int)sizeof path) return;
+    size_t learned = 0;
+    FILE *file = fopen(path, "r");
+    if (file) {
+        char line[160];
+        while (fgets(line, sizeof line, file)) {
+            unsigned vertex, pixel, cubes;
+            unsigned long long vertex_hash, pixel_hash;
+            if (sscanf(line, "pair %u %llx %u %llx %u", &vertex, &vertex_hash, &pixel, &pixel_hash, &cubes) != 5) continue;
+            const WarmPair pair = {vertex, pixel, cubes, vertex_hash, pixel_hash};
+            const size_t before = warm_count;
+            if (!warm_add(&pair)) break;
+            learned += warm_count > before;
+        }
+        fclose(file);
+    }
+    warm_file = fopen(path, "a");
+    fprintf(stderr, "shaders: %u programs to prepare (%u from earlier play on this console)%s\n", (unsigned)warm_count, (unsigned)learned,
+            warm_file ? "" : "; new ones cannot be recorded");
+}
+
+static void warm_learn(const HostStage *vertex, const HostStage *pixel, uint32_t cubes) {
+    warm_prepare();
+    if (!warm_file || warm_known(vertex->bytecode_hash, pixel->bytecode_hash, cubes)) return;
+    const WarmPair pair = {vertex->handle, pixel->handle, cubes, vertex->bytecode_hash, pixel->bytecode_hash};
+    if (!warm_add(&pair)) return;
+    fprintf(warm_file, "pair %u %016llx %u %016llx %u\n", (unsigned)vertex->handle, (unsigned long long)vertex->bytecode_hash,
+            (unsigned)pixel->handle, (unsigned long long)pixel->bytecode_hash, (unsigned)cubes);
+    fflush(warm_file);
+}
+
+static size_t warm_total(void) {
+    warm_prepare();
+    return warm_count < WARM_LIMIT ? warm_count : WARM_LIMIT;
+}
+
 /* Only the render worker accesses this cursor. Once the observed 514-stage library
  * has loaded, the game spends several seconds reading sound banks before its first
  * present. Use idle queue time to compile one real pair, then service queued work.
@@ -2864,16 +2969,17 @@ static double render_presented_ms;
 static int warmup_program(size_t index) {
     int ok = 1;
     pthread_mutex_lock(&host_lock);
-    HostStage *v = stage_find(startup_programs[index].vertex);
-    HostStage *p = stage_find(startup_programs[index].pixel);
-    if (host_device && v && p && v->bytecode_hash == startup_programs[index].vertex_hash &&
-        p->bytecode_hash == startup_programs[index].pixel_hash && psych_d9_context_acquire()) {
+    const WarmPair pair = warm_pairs[index];
+    HostStage *v = stage_find(pair.vertex);
+    HostStage *p = stage_find(pair.pixel);
+    if (host_device && v && p && v->bytecode_hash == pair.vertex_hash &&
+        p->bytecode_hash == pair.pixel_hash && psych_d9_context_acquire()) {
         if (gl.glGetError()) {
             /* Attribute errors from preceding game work before issuing speculative GL. */
             ok = 0;
-        } else if (!program_for(v, p, startup_programs[index].cubes)) {
+        } else if (!program_for(v, p, pair.cubes)) {
             fprintf(stderr, "graphics: shader warmup stopped: %s\n", host_error);
-            warmup_cursor = STARTUP_PROGRAM_COUNT;
+            warmup_cursor = warm_total();
             /* program_for publishes only a successful link. Leave the real draw
              * free to retry, as on the lazy path. */
             /* GL provides a finite set of error flags. A persistently lost context
@@ -2889,6 +2995,33 @@ static int warmup_program(size_t index) {
 }
 #endif
 
+#ifndef PSYCH_D3D9_NO_GPU
+/* Before the game's first frame (present_entry, on the thread that holds OpenGL): every listed
+ * program not yet prepared is made now, so none is compiled while the game is being played.
+ * From the shader cache this takes a moment; with an empty cache (the first start) it compiles. */
+static void warmup_finish(void) {
+    if (next_stage != STARTUP_STAGE_COUNT + 1) return; /* not the shader set the list was made for */
+    const size_t total = warm_total();
+    if (warmup_cursor >= total) return;
+    PsynxShaderStoreStats before, after;
+    psynx_shader_store_stats(&before);
+    const size_t first = warmup_cursor;
+    const uint32_t linked_before = programs_linked;
+    const double began = host_milliseconds();
+    while (warmup_cursor < total) {
+        if (!warmup_program(warmup_cursor++)) {
+            fprintf(stderr, "shaders: preparing stopped at an OpenGL error\n");
+            break;
+        }
+    }
+    psynx_shader_store_stats(&after);
+    fprintf(stderr, "shaders: %u programs prepared before the first frame in %.0f ms (%u linked; shader cache: %u found, %u added)\n",
+            (unsigned)(total - first), host_milliseconds() - began, programs_linked - linked_before, after.found - before.found,
+            after.added - before.added);
+    psynx_shader_store_sync();
+}
+#endif
+
 static void *render_main(void *unused) {
     (void)unused;
 #ifdef __SWITCH__
@@ -2899,7 +3032,7 @@ static void *render_main(void *unused) {
         while (render_done == render_issued) {
 #ifndef PSYCH_D3D9_NO_GPU
             const int warmup_left = !render_failed && next_stage == STARTUP_STAGE_COUNT + 1 &&
-                warmup_cursor < STARTUP_PROGRAM_COUNT && STARTUP_PROGRAM_COUNT < PROGRAM_LIMIT;
+                warmup_cursor < warm_total();
             const double paused = render_last_present ? host_milliseconds() - render_presented_ms : WARMUP_GAP_MS;
             if (warmup_left && paused >= WARMUP_GAP_MS) {
                 pthread_mutex_unlock(&render_lock);

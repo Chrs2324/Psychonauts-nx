@@ -36,7 +36,16 @@
 #include <switch.h>
 #include <malloc.h>
 #include "../d3d9/d3d9_host.h"
+#include "../d3d9/shader_store.h"
 #include "version.h"
+
+/* Mesa rebuilt with its shader cache (tools/switch/build_mesa.sh) keeps compiled shaders through
+ * these callbacks; the stock devkitPro Mesa has no such function, and then this weak reference is
+ * null and every start compiles as before. (The object defining it is linked either way: the GPU
+ * driver calls disk_cache_create from it.) */
+extern void disk_cache_switch_set_callbacks(void (*put)(const void *, signed long, const void *, signed long),
+                                            signed long (*get)(const void *, signed long, void *, signed long))
+    __attribute__((weak));
 
 #define PSYCHONAUTS_SWITCH_ROOT "sdmc:/switch/psychonauts-nx"
 
@@ -387,6 +396,7 @@ void NX_NORETURN __libnx_exit(int rc) {
 }
 
 static void release_at_exit(void) {
+    psynx_shader_store_sync();
     const uint32_t rc = psychonauts_program_release();
     if (rc) fprintf(stderr, "psychonauts: releasing guest memory failed: %08X\n", rc);
     fflush(stderr);
@@ -553,6 +563,26 @@ int main(int argc, char **argv) {
      * on by default in v66, it felt less responsive to the owner, the menus most (2026-11-29). */
     if (access(PSYCHONAUTS_SWITCH_ROOT "/fps-steady", F_OK) == 0) setenv("PSYNX_PACING", "steady", 0);
     fprintf(stderr, "pacing: %s\n", getenv("PSYNX_PACING") ? "steady (fps-steady file present)" : "free");
+    /* The shader cache (runtime/d3d9/shader_store.c): shaders compiled once are kept in
+     * shadercache/ next to the NRO and read back at every later start, before the GPU driver
+     * starts (it asks for the cache when EGL is set up). Nothing in that folder is ever deleted.
+     * An (empty) file named no-shader-cache next to the NRO turns it off. */
+    if (access(PSYCHONAUTS_SWITCH_ROOT "/no-shader-cache", F_OK) == 0) {
+        fprintf(stderr, "shader cache: off (no-shader-cache file present)\n");
+    } else if (!disk_cache_switch_set_callbacks) {
+        fprintf(stderr, "shader cache: not in this build's Mesa; shaders are compiled at each start\n");
+    } else {
+        mkdir(PSYCHONAUTS_SWITCH_ROOT "/shadercache", 0777);
+        struct timespec began, ended;
+        clock_gettime(CLOCK_MONOTONIC, &began);
+        if (psynx_shader_store_open(PSYCHONAUTS_SWITCH_ROOT "/shadercache/mesa-shaders-1.bin")) {
+            disk_cache_switch_set_callbacks(psynx_shader_store_put, psynx_shader_store_get);
+            setenv("PSYNX_SHADER_CACHE_DIR", PSYCHONAUTS_SWITCH_ROOT "/shadercache", 0);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &ended);
+        fprintf(stderr, "shader cache: read in %.0f ms\n",
+                (double)(ended.tv_sec - began.tv_sec) * 1e3 + (double)(ended.tv_nsec - began.tv_nsec) / 1e6);
+    }
     const int render_thread = access(PSYCHONAUTS_SWITCH_ROOT "/no-render-thread", F_OK) != 0;
     if (render_thread) setenv("PSYNX_RENDER_THREAD", "1", 0);
     fprintf(stderr, "render thread: %s\n", render_thread ? "on" : "off (no-render-thread file present)");

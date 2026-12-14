@@ -43,6 +43,16 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def mesa_report(toolchain):
+    """Which Mesa the program links: the one rebuilt with the shader cache (tools/switch/build_mesa.sh),
+    searched first, or the toolchain's stock Mesa (every start compiles its shaders then)."""
+    rebuilt = toolchain.parent / "mesa-switch/lib/libEGL.a"
+    if rebuilt.exists():
+        return dict(kind="shader cache (tools/switch/build_mesa.sh)", libEGL_sha256=sha256(rebuilt))
+    return dict(kind="stock devkitPro (no shader cache)",
+                libEGL_sha256=sha256(toolchain / "portlibs/switch/lib/libEGL.a"))
+
+
 def build(out, whole_game, profile_path, sound=None, full_abi_check=False, profile_markers=False, pgo=None, lto=False):
     # The checked build keeps the translator's full per-call ABI check; the default (fast) build
     # checks only the stack pointer (runtime/switch/stack_check/recomp_types.h).
@@ -139,6 +149,7 @@ def build(out, whole_game, profile_path, sound=None, full_abi_check=False, profi
                   build_id=[line.split(":", 1)[1].strip() for line in build_id.splitlines() if "Build ID" in line],
                   sd_layout="sdmc:/switch/psychonauts-nx/: the NRO and the game folder's contents (the "
                             "program reads the game's own sound DLLs there); log psychonauts.log there",
+                  mesa=mesa_report(SWITCH_TOOLCHAIN),
                   hardware="not run")
     (out / "build.json").write_text(json.dumps(report, indent=2) + "\n")
     return report

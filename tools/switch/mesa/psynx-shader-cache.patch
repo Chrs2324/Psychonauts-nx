@@ -1,0 +1,725 @@
+diff --git a/include/c11/threads.h b/include/c11/threads.h
+index b512521..b3f91a1 100644
+--- a/include/c11/threads.h
++++ b/include/c11/threads.h
+@@ -46,6 +46,8 @@
+ #ifndef HAVE_TIMESPEC_GET
+ #include <sys/time.h>
+ 
++/* Newer newlib declares timespec_get without defining it: keep Mesa's own. */
++#define timespec_get mesa_timespec_get
+ static inline int
+ timespec_get(struct timespec *ts, int base)
+ {
+diff --git a/meson.build b/meson.build
+index 0ed24fd..4ddd132 100644
+--- a/meson.build
++++ b/meson.build
+@@ -833,7 +833,8 @@ endif
+ with_shader_cache = false
+ _shader_cache = get_option('shader-cache')
+ if _shader_cache != 'false'
+-  if ['windows','horizon'].contains(host_machine.system())
++  # Horizon: on, with storage handed to the application (src/util/disk_cache.c, __SWITCH__).
++  if host_machine.system() == 'windows'
+     if _shader_cache == 'true'
+       error('Shader Cache does not currently work on Windows')
+     endif
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_driver.h b/src/gallium/drivers/nouveau/codegen/nv50_ir_driver.h
+index 5dc0e24..eb8d8b1 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_driver.h
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_driver.h
+@@ -202,6 +202,12 @@ extern "C" {
+ 
+ extern int nv50_ir_generate_code(struct nv50_ir_prog_info *);
+ 
++/* For the shader cache (nvc0_program.c). */
++extern size_t nv50_ir_relocs_size(const void *relocData);
++extern uint32_t nv50_ir_fixups_count(const void *fixupData);
++extern bool nv50_ir_fixups_encode(const void *fixupData, uint32_t *out);
++extern void *nv50_ir_fixups_decode(uint32_t count, const uint32_t *in);
++
+ extern void nv50_ir_relocate_code(void *relocData, uint32_t *code,
+                                   uint32_t codePos,
+                                   uint32_t libPos,
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gk110.cpp b/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gk110.cpp
+index 2118c31..bd3fe9a 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gk110.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gk110.cpp
+@@ -2802,4 +2802,12 @@ TargetNVC0::createCodeEmitterGK110(Program::Type type)
+    return emit;
+ }
+ 
++// The fixup functions this emitter can name, for the shader cache (nv50_ir_fixups_encode).
++void
++gk110_fixup_functions(FixupApply table[2])
++{
++   table[0] = interpApply;
++   table[1] = selpFlip;
++}
++
+ } // namespace nv50_ir
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gm107.cpp b/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gm107.cpp
+index e244bd0..7a4349f 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gm107.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gm107.cpp
+@@ -4610,4 +4610,12 @@ TargetGM107::createCodeEmitterGM107(Program::Type type)
+    return emit;
+ }
+ 
++// The fixup functions this emitter can name, for the shader cache (nv50_ir_fixups_encode).
++void
++gm107_fixup_functions(FixupApply table[2])
++{
++   table[0] = interpApply;
++   table[1] = selpFlip;
++}
++
+ } // namespace nv50_ir
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_nv50.cpp b/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_nv50.cpp
+index 03fada1..27649d6 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_nv50.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_nv50.cpp
+@@ -2228,4 +2228,12 @@ TargetNV50::getCodeEmitter(Program::Type type)
+    return emit;
+ }
+ 
++// The fixup functions this emitter can name, for the shader cache (nv50_ir_fixups_encode).
++void
++nv50_fixup_functions(FixupApply table[2])
++{
++   table[0] = interpApply;
++   table[1] = alphatestSet;
++}
++
+ } // namespace nv50_ir
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_nvc0.cpp b/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_nvc0.cpp
+index e91a2de..8a95970 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_nvc0.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_nvc0.cpp
+@@ -3539,4 +3539,16 @@ TargetNVC0::getCodeEmitter(Program::Type type)
+ 
+ #endif
+ 
++// The fixup functions this emitter can name, for the shader cache (nv50_ir_fixups_encode).
++void
++nvc0_fixup_functions(FixupApply table[2])
++{
++#ifndef __SWITCH__
++   table[0] = interpApply;
++   table[1] = selpFlip;
++#else
++   table[0] = table[1] = NULL; // not built on the Switch
++#endif
++}
++
+ } // namespace nv50_ir
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_target.cpp b/src/gallium/drivers/nouveau/codegen/nv50_ir_target.cpp
+index c2c2fce..f70b9ac 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_target.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_target.cpp
+@@ -20,6 +20,8 @@
+  * OTHER DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include <new>
++
+ #include "codegen/nv50_ir.h"
+ #include "codegen/nv50_ir_target.h"
+ 
+@@ -491,8 +493,77 @@ RelocEntry::apply(uint32_t *binary, const RelocInfo *info) const
+ 
+ #include "codegen/nv50_ir_driver.h"
+ 
++// Fixups name functions, whose addresses change with every load of the program: in the shader
++// cache each is kept as its place in this table.
++#define NV50_IR_FIXUP_KINDS 8
++static void
++nv50_ir_fixup_table(nv50_ir::FixupApply table[NV50_IR_FIXUP_KINDS])
++{
++   nv50_ir::nvc0_fixup_functions(&table[0]);
++   nv50_ir::gk110_fixup_functions(&table[2]);
++   nv50_ir::gm107_fixup_functions(&table[4]);
++   nv50_ir::nv50_fixup_functions(&table[6]);
++}
++
+ extern "C" {
+ 
++size_t
++nv50_ir_relocs_size(const void *relocData)
++{
++   const nv50_ir::RelocInfo *info =
++      reinterpret_cast<const nv50_ir::RelocInfo *>(relocData);
++   return sizeof(nv50_ir::RelocInfo) + info->count * sizeof(nv50_ir::RelocEntry);
++}
++
++uint32_t
++nv50_ir_fixups_count(const void *fixupData)
++{
++   return reinterpret_cast<const nv50_ir::FixupInfo *>(fixupData)->count;
++}
++
++// Two words an entry: the function's number, then the entry's value. False when a function
++// is not in the table.
++bool
++nv50_ir_fixups_encode(const void *fixupData, uint32_t *out)
++{
++   const nv50_ir::FixupInfo *info =
++      reinterpret_cast<const nv50_ir::FixupInfo *>(fixupData);
++   nv50_ir::FixupApply table[NV50_IR_FIXUP_KINDS];
++   nv50_ir_fixup_table(table);
++   for (unsigned i = 0; i < info->count; ++i) {
++      unsigned kind = 0;
++      while (kind < NV50_IR_FIXUP_KINDS && table[kind] != info->entry[i].apply)
++         ++kind;
++      if (kind == NV50_IR_FIXUP_KINDS)
++         return false;
++      out[2 * i] = kind;
++      out[2 * i + 1] = info->entry[i].val;
++   }
++   return true;
++}
++
++// The fixups nv50_ir_fixups_encode wrote, in memory FREE releases; NULL for a bad number.
++void *
++nv50_ir_fixups_decode(uint32_t count, const uint32_t *in)
++{
++   nv50_ir::FixupApply table[NV50_IR_FIXUP_KINDS];
++   nv50_ir_fixup_table(table);
++   nv50_ir::FixupInfo *info = reinterpret_cast<nv50_ir::FixupInfo *>(
++      MALLOC(sizeof(nv50_ir::FixupInfo) + count * sizeof(nv50_ir::FixupEntry)));
++   if (!info)
++      return NULL;
++   info->count = count;
++   for (unsigned i = 0; i < count; ++i) {
++      if (in[2 * i] >= NV50_IR_FIXUP_KINDS || !table[in[2 * i]]) {
++         FREE(info);
++         return NULL;
++      }
++      new (&info->entry[i]) nv50_ir::FixupEntry(table[in[2 * i]], 0, 0, 0);
++      info->entry[i].val = in[2 * i + 1];
++   }
++   return info;
++}
++
+ void
+ nv50_ir_relocate_code(void *relocData, uint32_t *code,
+                       uint32_t codePos,
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_target.h b/src/gallium/drivers/nouveau/codegen/nv50_ir_target.h
+index afeca14..052fb33 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_target.h
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_target.h
+@@ -91,6 +91,12 @@ struct FixupInfo
+    FixupEntry entry[0];
+ };
+ 
++// Each emitter's fixup functions (two each), numbered for the shader cache.
++void nvc0_fixup_functions(FixupApply table[2]);
++void gk110_fixup_functions(FixupApply table[2]);
++void gm107_fixup_functions(FixupApply table[2]);
++void nv50_fixup_functions(FixupApply table[2]);
++
+ class CodeEmitter
+ {
+ public:
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_context.h b/src/gallium/drivers/nouveau/nvc0/nvc0_context.h
+index dacb484..6d4d1ce 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_context.h
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_context.h
+@@ -320,7 +320,9 @@ const void *nvc0_get_sample_locations(unsigned);
+ extern struct draw_stage *nvc0_draw_render_stage(struct nvc0_context *);
+ 
+ /* nvc0_program.c */
++struct disk_cache;
+ bool nvc0_program_translate(struct nvc0_program *, uint16_t chipset,
++                            struct disk_cache *,
+                             struct pipe_debug_callback *);
+ bool nvc0_program_upload(struct nvc0_context *, struct nvc0_program *);
+ void nvc0_program_destroy(struct nvc0_context *, struct nvc0_program *);
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_program.c b/src/gallium/drivers/nouveau/nvc0/nvc0_program.c
+index 4cbe3cb..6ac9043 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_program.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_program.c
+@@ -26,6 +26,9 @@
+ #include "tgsi/tgsi_ureg.h"
+ 
+ #include "nvc0/nvc0_context.h"
++#include "tgsi/tgsi_parse.h"
++#include "util/disk_cache.h"
++#include "util/mesa-sha1.h"
+ 
+ #include "codegen/nv50_ir_driver.h"
+ #include "nvc0/nve4_compute.h"
+@@ -568,12 +571,204 @@ nvc0_program_dump(struct nvc0_program *prog)
+ }
+ #endif
+ 
++/* ---- translated programs in the shader cache ----
++ * A program is kept under a key made of everything nvc0_program_translate reads: the TGSI, the
++ * program type, the chipset and the user clip planes (stream output and compute programs are
++ * not kept). What translation sets is stored and read back; nv50_ir does not run then. The
++ * code is stored before nvc0_program_upload relocates it and applies its fixups. */
++#define NVC0_CACHED_PROGRAM_MAGIC 0x31435650u /* "PVC1" */
++
++struct nvc0_cached_program {
++   uint32_t magic;
++   uint32_t code_size, relocs_size, fixups;
++   uint32_t hdr[20];
++   uint32_t flags[2];
++   uint32_t vp_clip_mode, tp_tess_mode, cp_smem_size;
++   uint8_t num_gprs, need_tls, num_barriers;
++   uint8_t vp_clip_enable, vp_cull_enable, vp_num_ucps, vp_edgeflag;
++   uint8_t vp_need_vertex_id, vp_need_draw_parameters, vp_layer_viewport_relative;
++   uint8_t fp_early_z, fp_colors, fp_color_interp[2];
++   uint8_t fp_sample_mask_in, fp_reads_framebuffer, fp_post_depth_coverage;
++   uint8_t pad[3];
++};
++
++static bool
++nvc0_program_cache_key(struct disk_cache *cache, const struct nvc0_program *prog,
++                       uint16_t chipset, cache_key key)
++{
++#ifdef NDEBUG
++   static const char tag[] = "nvc0 translated program 1";
++   struct mesa_sha1 ctx;
++   unsigned char sha1[20];
++   const uint32_t inputs[4] = { prog->type, chipset, prog->vp.num_ucps, prog->cp.smem_size };
++
++   if (!cache || prog->type == PIPE_SHADER_COMPUTE ||
++       prog->pipe.type != PIPE_SHADER_IR_TGSI || !prog->pipe.tokens ||
++       prog->pipe.stream_output.num_outputs)
++      return false;
++   _mesa_sha1_init(&ctx);
++   _mesa_sha1_update(&ctx, tag, sizeof(tag));
++   _mesa_sha1_update(&ctx, inputs, sizeof(inputs));
++   _mesa_sha1_update(&ctx, prog->pipe.tokens,
++                     tgsi_num_tokens(prog->pipe.tokens) * sizeof(struct tgsi_token));
++   _mesa_sha1_final(&ctx, sha1);
++   disk_cache_compute_key(cache, sha1, sizeof(sha1), key);
++   return true;
++#else
++   /* Debug builds read NV50_PROG_* options that change the code: not cached. */
++   return false;
++#endif
++}
++
++static bool
++nvc0_program_cache_load(struct disk_cache *cache, const cache_key key,
++                        struct nvc0_program *prog)
++{
++   struct nvc0_cached_program c;
++   size_t size = 0;
++   uint8_t *data = disk_cache_get(cache, key, &size);
++   const uint8_t *at;
++   uint32_t *code = NULL;
++   void *relocs = NULL, *fixups = NULL;
++
++   if (!data)
++      return false;
++   if (size < sizeof(c))
++      goto fail;
++   memcpy(&c, data, sizeof(c));
++   if (c.magic != NVC0_CACHED_PROGRAM_MAGIC || (c.code_size & 3) || (c.relocs_size & 3) ||
++       (c.relocs_size && c.relocs_size < 4 * sizeof(uint32_t)) ||
++       size != sizeof(c) + (size_t)c.code_size + c.relocs_size + (size_t)c.fixups * 8)
++      goto fail;
++   at = data + sizeof(c);
++   if (c.code_size) {
++      code = MALLOC(c.code_size);
++      if (!code)
++         goto fail;
++      memcpy(code, at, c.code_size);
++      at += c.code_size;
++   }
++   if (c.relocs_size) {
++      relocs = MALLOC(c.relocs_size);
++      if (!relocs)
++         goto fail;
++      memcpy(relocs, at, c.relocs_size);
++      at += c.relocs_size;
++      if (nv50_ir_relocs_size(relocs) != c.relocs_size)
++         goto fail;
++   }
++   if (c.fixups) {
++      fixups = nv50_ir_fixups_decode(c.fixups, (const uint32_t *)at);
++      if (!fixups)
++         goto fail;
++   }
++
++   prog->code = code;
++   prog->code_size = c.code_size;
++   prog->relocs = relocs;
++   prog->fixups = fixups;
++   memcpy(prog->hdr, c.hdr, sizeof(prog->hdr));
++   memcpy(prog->flags, c.flags, sizeof(prog->flags));
++   prog->num_gprs = c.num_gprs;
++   prog->need_tls = c.need_tls;
++   prog->num_barriers = c.num_barriers;
++   prog->cp.smem_size = c.cp_smem_size;
++   prog->vp.clip_mode = c.vp_clip_mode;
++   prog->vp.clip_enable = c.vp_clip_enable;
++   prog->vp.cull_enable = c.vp_cull_enable;
++   prog->vp.num_ucps = c.vp_num_ucps;
++   prog->vp.edgeflag = c.vp_edgeflag;
++   prog->vp.need_vertex_id = c.vp_need_vertex_id;
++   prog->vp.need_draw_parameters = c.vp_need_draw_parameters;
++   prog->vp.layer_viewport_relative = c.vp_layer_viewport_relative;
++   prog->tp.tess_mode = c.tp_tess_mode;
++   prog->fp.early_z = c.fp_early_z;
++   prog->fp.colors = c.fp_colors;
++   prog->fp.color_interp[0] = c.fp_color_interp[0];
++   prog->fp.color_interp[1] = c.fp_color_interp[1];
++   prog->fp.sample_mask_in = c.fp_sample_mask_in;
++   prog->fp.reads_framebuffer = c.fp_reads_framebuffer;
++   prog->fp.post_depth_coverage = c.fp_post_depth_coverage;
++   free(data);
++   return true;
++
++fail:
++   FREE(code);
++   FREE(relocs);
++   FREE(fixups);
++   free(data);
++   return false;
++}
++
++static void
++nvc0_program_cache_store(struct disk_cache *cache, const cache_key key,
++                         const struct nvc0_program *prog)
++{
++   struct nvc0_cached_program c;
++   const size_t relocs_size = prog->relocs ? nv50_ir_relocs_size(prog->relocs) : 0;
++   const uint32_t fixups = prog->fixups ? nv50_ir_fixups_count(prog->fixups) : 0;
++   size_t size;
++   uint8_t *data, *at;
++
++   if (prog->tfb || (prog->code_size & 3) || (relocs_size & 3))
++      return;
++   size = sizeof(c) + prog->code_size + relocs_size + (size_t)fixups * 8;
++   data = CALLOC(1, size);
++   if (!data)
++      return;
++   memset(&c, 0, sizeof(c));
++   c.magic = NVC0_CACHED_PROGRAM_MAGIC;
++   c.code_size = prog->code_size;
++   c.relocs_size = relocs_size;
++   c.fixups = fixups;
++   memcpy(c.hdr, prog->hdr, sizeof(c.hdr));
++   memcpy(c.flags, prog->flags, sizeof(c.flags));
++   c.num_gprs = prog->num_gprs;
++   c.need_tls = prog->need_tls;
++   c.num_barriers = prog->num_barriers;
++   c.cp_smem_size = prog->cp.smem_size;
++   c.vp_clip_mode = prog->vp.clip_mode;
++   c.vp_clip_enable = prog->vp.clip_enable;
++   c.vp_cull_enable = prog->vp.cull_enable;
++   c.vp_num_ucps = prog->vp.num_ucps;
++   c.vp_edgeflag = prog->vp.edgeflag;
++   c.vp_need_vertex_id = prog->vp.need_vertex_id;
++   c.vp_need_draw_parameters = prog->vp.need_draw_parameters;
++   c.vp_layer_viewport_relative = prog->vp.layer_viewport_relative;
++   c.tp_tess_mode = prog->tp.tess_mode;
++   c.fp_early_z = prog->fp.early_z;
++   c.fp_colors = prog->fp.colors;
++   c.fp_color_interp[0] = prog->fp.color_interp[0];
++   c.fp_color_interp[1] = prog->fp.color_interp[1];
++   c.fp_sample_mask_in = prog->fp.sample_mask_in;
++   c.fp_reads_framebuffer = prog->fp.reads_framebuffer;
++   c.fp_post_depth_coverage = prog->fp.post_depth_coverage;
++   memcpy(data, &c, sizeof(c));
++   at = data + sizeof(c);
++   if (prog->code_size)
++      memcpy(at, prog->code, prog->code_size);
++   at += prog->code_size;
++   if (relocs_size)
++      memcpy(at, prog->relocs, relocs_size);
++   at += relocs_size;
++   if (!fixups || nv50_ir_fixups_encode(prog->fixups, (uint32_t *)at))
++      disk_cache_put(cache, key, data, size, NULL);
++   FREE(data);
++}
++
+ bool
+ nvc0_program_translate(struct nvc0_program *prog, uint16_t chipset,
++                       struct disk_cache *disk_shader_cache,
+                        struct pipe_debug_callback *debug)
+ {
+    struct nv50_ir_prog_info *info;
+    int ret;
++   cache_key cache_key;
++   const bool cacheable =
++      nvc0_program_cache_key(disk_shader_cache, prog, chipset, cache_key);
++
++   if (cacheable && nvc0_program_cache_load(disk_shader_cache, cache_key, prog))
++      return true;
+ 
+    info = CALLOC_STRUCT(nv50_ir_prog_info);
+    if (!info)
+@@ -723,6 +918,9 @@ nvc0_program_translate(struct nvc0_program *prog, uint16_t chipset,
+       nvc0_program_dump(prog);
+ #endif
+ 
++   if (cacheable)
++      nvc0_program_cache_store(disk_shader_cache, cache_key, prog);
++
+ out:
+ #ifndef __SWITCH__
+    if (info->bin.sourceRep == PIPE_SHADER_IR_NIR)
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_shader_state.c b/src/gallium/drivers/nouveau/nvc0/nvc0_shader_state.c
+index b7e0c8a..9089a10 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_shader_state.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_shader_state.c
+@@ -54,7 +54,8 @@ nvc0_program_validate(struct nvc0_context *nvc0, struct nvc0_program *prog)
+ 
+    if (!prog->translated) {
+       prog->translated = nvc0_program_translate(
+-         prog, nvc0->screen->base.device->chipset, &nvc0->base.debug);
++         prog, nvc0->screen->base.device->chipset,
++         nvc0->screen->base.disk_shader_cache, &nvc0->base.debug);
+       if (!prog->translated)
+          return false;
+    }
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_state.c b/src/gallium/drivers/nouveau/nvc0/nvc0_state.c
+index a2cb6f3..20ddfff 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_state.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_state.c
+@@ -618,6 +618,7 @@ nvc0_sp_state_create(struct pipe_context *pipe,
+ 
+    prog->translated = nvc0_program_translate(
+       prog, nvc0_context(pipe)->screen->base.device->chipset,
++      nvc0_context(pipe)->screen->base.disk_shader_cache,
+       &nouveau_context(pipe)->debug);
+ 
+    return (void *)prog;
+@@ -761,6 +762,7 @@ nvc0_cp_state_create(struct pipe_context *pipe,
+ 
+    prog->translated = nvc0_program_translate(
+       prog, nvc0_context(pipe)->screen->base.device->chipset,
++      nvc0_context(pipe)->screen->base.disk_shader_cache,
+       &nouveau_context(pipe)->debug);
+ 
+    return (void *)prog;
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index a92d621..becb5b5 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -21,7 +21,7 @@
+  * IN THE SOFTWARE.
+  */
+ 
+-#ifdef ENABLE_SHADER_CACHE
++#if defined(ENABLE_SHADER_CACHE) && !defined(__SWITCH__)
+ 
+ #include <ctype.h>
+ #include <ftw.h>
+@@ -1341,4 +1341,166 @@ disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put,
+    cache->blob_get_cb = get;
+ }
+ 
+-#endif /* ENABLE_SHADER_CACHE */
++#endif /* ENABLE_SHADER_CACHE && !__SWITCH__ */
++
++#if defined(ENABLE_SHADER_CACHE) && defined(__SWITCH__)
++
++/* Horizon (Nintendo Switch homebrew) has no mmap, flock, home folder or process-shared index,
++ * which the file cache above needs. Here the cache keeps nothing itself: every item goes to
++ * the callbacks the application registered (disk_cache_switch_set_callbacks), the same
++ * interface as EGL_ANDROID_blob_cache. Keys are computed exactly as above. */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "util/debug.h"
++#include "util/mesa-sha1.h"
++#include "util/ralloc.h"
++
++#include "disk_cache.h"
++
++#define CACHE_VERSION 1
++
++struct disk_cache {
++   uint8_t *driver_keys_blob;
++   size_t driver_keys_blob_size;
++   disk_cache_put_cb blob_put_cb;
++   disk_cache_get_cb blob_get_cb;
++};
++
++static disk_cache_put_cb switch_put_cb;
++static disk_cache_get_cb switch_get_cb;
++
++void
++disk_cache_switch_set_callbacks(disk_cache_put_cb put, disk_cache_get_cb get)
++{
++   switch_put_cb = put;
++   switch_get_cb = get;
++}
++
++struct disk_cache *
++disk_cache_create(const char *gpu_name, const char *driver_id,
++                  uint64_t driver_flags)
++{
++   if (!switch_put_cb || !switch_get_cb)
++      return NULL;
++   if (env_var_as_boolean("MESA_GLSL_CACHE_DISABLE", false))
++      return NULL;
++
++   struct disk_cache *cache = rzalloc(NULL, struct disk_cache);
++   if (cache == NULL)
++      return NULL;
++
++   /* The driver keys of the file cache, in the same order. */
++   uint8_t cache_version = CACHE_VERSION;
++   uint8_t ptr_size = sizeof(void *);
++   size_t id_size = strlen(driver_id) + 1;
++   size_t gpu_name_size = strlen(gpu_name) + 1;
++   cache->driver_keys_blob_size = sizeof(cache_version) + id_size + gpu_name_size +
++                                  sizeof(ptr_size) + sizeof(driver_flags);
++   cache->driver_keys_blob = ralloc_size(cache, cache->driver_keys_blob_size);
++   if (!cache->driver_keys_blob) {
++      ralloc_free(cache);
++      return NULL;
++   }
++   uint8_t *blob = cache->driver_keys_blob;
++   memcpy(blob, &cache_version, sizeof(cache_version));
++   blob += sizeof(cache_version);
++   memcpy(blob, driver_id, id_size);
++   blob += id_size;
++   memcpy(blob, gpu_name, gpu_name_size);
++   blob += gpu_name_size;
++   memcpy(blob, &ptr_size, sizeof(ptr_size));
++   blob += sizeof(ptr_size);
++   memcpy(blob, &driver_flags, sizeof(driver_flags));
++
++   cache->blob_put_cb = switch_put_cb;
++   cache->blob_get_cb = switch_get_cb;
++   return cache;
++}
++
++void
++disk_cache_destroy(struct disk_cache *cache)
++{
++   ralloc_free(cache);
++}
++
++void
++disk_cache_wait_for_idle(struct disk_cache *cache)
++{
++   (void)cache;
++}
++
++/* An item that failed to load: stored again as empty, which reads as missing, so the next
++ * compile can store a good one. */
++void
++disk_cache_remove(struct disk_cache *cache, const cache_key key)
++{
++   cache->blob_put_cb(key, CACHE_KEY_SIZE, NULL, 0);
++}
++
++void
++disk_cache_put(struct disk_cache *cache, const cache_key key,
++               const void *data, size_t size,
++               struct cache_item_metadata *cache_item_metadata)
++{
++   (void)cache_item_metadata;
++   if (size)
++      cache->blob_put_cb(key, CACHE_KEY_SIZE, data, size);
++}
++
++/* The size first, then the item: no fixed limit (the Android path reads at most 64 KiB). */
++void *
++disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
++{
++   if (size)
++      *size = 0;
++   signed long bytes = cache->blob_get_cb(key, CACHE_KEY_SIZE, NULL, 0);
++   if (bytes <= 0)
++      return NULL;
++   void *data = malloc(bytes);
++   if (!data)
++      return NULL;
++   if (cache->blob_get_cb(key, CACHE_KEY_SIZE, data, bytes) != bytes) {
++      free(data);
++      return NULL;
++   }
++   if (size)
++      *size = bytes;
++   return data;
++}
++
++void
++disk_cache_put_key(struct disk_cache *cache, const cache_key key)
++{
++   cache->blob_put_cb(key, CACHE_KEY_SIZE, key, sizeof(uint32_t));
++}
++
++bool
++disk_cache_has_key(struct disk_cache *cache, const cache_key key)
++{
++   return cache->blob_get_cb(key, CACHE_KEY_SIZE, NULL, 0) > 0;
++}
++
++void
++disk_cache_compute_key(struct disk_cache *cache, const void *data, size_t size,
++                       cache_key key)
++{
++   struct mesa_sha1 ctx;
++
++   _mesa_sha1_init(&ctx);
++   _mesa_sha1_update(&ctx, cache->driver_keys_blob,
++                     cache->driver_keys_blob_size);
++   _mesa_sha1_update(&ctx, data, size);
++   _mesa_sha1_final(&ctx, key);
++}
++
++void
++disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put,
++                         disk_cache_get_cb get)
++{
++   cache->blob_put_cb = put;
++   cache->blob_get_cb = get;
++}
++
++#endif /* ENABLE_SHADER_CACHE && __SWITCH__ */
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+index e5dca8e..63bae3a 100644
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -138,8 +138,19 @@ disk_cache_get_function_identifier(void *ptr, struct mesa_sha1 *ctx)
+ static inline bool
+ disk_cache_get_function_identifier(void *ptr, struct mesa_sha1 *ctx)
+ {
++#ifdef __SWITCH__
++   /* Horizon has no dladdr: the build names itself. Part of every cache key, so a cache made by
++    * another Mesa build or compiler is never read. Change the tag with any change to what
++    * Mesa's compilers produce. */
++   static const char tag[] = "switch-mesa-20.1.0-5 psynx-shader-cache-1 "
++                             PACKAGE_VERSION " gcc " __VERSION__;
++   (void)ptr;
++   _mesa_sha1_update(ctx, tag, sizeof(tag));
++   return true;
++#else
+    return false;
+ #endif
++#endif
+ }
+ 
+ /* Provide inlined stub functions if the shader cache is disabled. */
+@@ -176,6 +187,18 @@ struct disk_cache *
+ disk_cache_create(const char *gpu_name, const char *timestamp,
+                   uint64_t driver_flags);
+ 
++#ifdef __SWITCH__
++/**
++ * Horizon: where cache items are kept. Call before the GPU screen is made (before EGL is
++ * initialised); without it disk_cache_create() returns NULL and nothing is cached.
++ * put(key, key_size, value, value_size) stores an item (value_size 0: the item is gone);
++ * get(key, key_size, value, value_size) returns the item's size, 0 when there is none, and
++ * copies it into value only when value_size is at least that size.
++ */
++void
++disk_cache_switch_set_callbacks(disk_cache_put_cb put, disk_cache_get_cb get);
++#endif
++
+ /**
+  * Destroy a cache object, (freeing all associated resources).
+  */

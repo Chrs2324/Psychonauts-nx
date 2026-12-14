@@ -19,7 +19,8 @@ CXX_FLAGS = ("-std=c++17", "-fno-fast-math", "-ffp-contract=off")
 
 def host_sources(gpu):
     """Every source file of the host, C and C++."""
-    common = [D3D9 / "d3d9_host.c", D3D9 / "d3d9_resources.c", D3D9 / "d3d9_ffp.c", D3D9 / "cpu_sampler.c"]
+    common = [D3D9 / "d3d9_host.c", D3D9 / "d3d9_resources.c", D3D9 / "d3d9_ffp.c", D3D9 / "cpu_sampler.c",
+              D3D9 / "shader_store.c"]
     if gpu:
         return [*common, D3D9 / "d3d9_platform_sdl.c", *SHADER_SOURCES]
     return [*common, D3D9 / "d3d9_platform_none.c"]
