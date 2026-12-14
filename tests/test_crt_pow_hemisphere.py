@@ -20,3 +20,13 @@ class HemispherePower(unittest.TestCase):
     binary=out/(target+'-'+opt);cmd=[cc,*flags,'-'+opt,'-std=c11','-include',str(header),'-I',str(ROOT/'tests/recomp'),str(ROOT/'tests/recomp/crt_pow_hemisphere_probe.c'),*ld,'-lm','-o',str(binary)]
     p=subprocess.run(cmd,capture_output=True,text=True);self.assertEqual(p.returncode,0,p.stderr);p=subprocess.run([*runner,str(binary)],capture_output=True,text=True,timeout=15);self.assertEqual(p.returncode,0,p.stdout+p.stderr);records.append(dict(target=target,opt=opt,command=cmd))
   (out/'result.json').write_text(json.dumps(dict(seconds=time.monotonic()-start,cases=records),indent=2)+'\n')
+ def test_host_power_underflow(self):
+  """Whole-game builds with the sound DLLs: a pow result that underflows (subnormal or +0) is
+  answered with ERANGE; overflow and operands outside the domain still stop (crt_pow_host_probe.c)."""
+  out=ROOT/'build/fixtures/phase49/pow-host';out.mkdir(parents=True,exist_ok=True);header=out/'config.h';header.write_text(C.config()+'\n')
+  for target in(('native','aarch64')if os.environ.get('PSYCHONAUTS_RUN_ARM64_TESTS')=='1'else('native',)):
+   cc,flags,ld,runner=target_settings(target)
+   for opt in('O0','O2'):
+    binary=out/(target+'-'+opt);cmd=[cc,*flags,'-'+opt,'-std=c11','-include',str(header),'-I',str(ROOT/'tests/recomp'),str(ROOT/'tests/recomp/crt_pow_host_probe.c'),*ld,'-lm','-o',str(binary)]
+    p=subprocess.run(cmd,capture_output=True,text=True);self.assertEqual(p.returncode,0,p.stderr)
+    p=subprocess.run([*runner,str(binary)],capture_output=True,text=True,timeout=15);self.assertEqual(p.returncode,0,'%s %s: exit %d %s'%(target,opt,p.returncode,p.stdout+p.stderr))

@@ -58,15 +58,28 @@ static uint64_t timing_sample(uint32_t index,int *ok) {
     if(real_clock<0){const char *r=getenv("PSYNX_REAL_CLOCK");real_clock=r&&*r=='1';}
     if(real_clock && count>=1u) {
         static uint32_t memo_index[4]={UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
-        static uint64_t memo_value[4],origin_host,previous;
+        static uint64_t memo_value[4],origin_host,previous,host_before,host_away;
         static uint32_t newest=UINT32_MAX;
         for(unsigned i=0;i<4;i++)if(memo_index[i]==index)return memo_value[i];
         if(newest!=UINT32_MAX && index<newest){*ok=0;return 0;} /* an old sample no longer kept */
         struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);
         const uint64_t host=(uint64_t)now.tv_sec*1000000000u+(uint64_t)now.tv_nsec;
         const uint64_t last=MEM32(base+32+8*(count-1u))|((uint64_t)MEM32(base+36+8*(count-1u))<<32);
-        if(newest==UINT32_MAX){origin_host=host;previous=last;}
-        uint64_t t=last+(host-origin_host);
+        if(newest==UINT32_MAX){origin_host=host;previous=last;host_before=host;}
+        /* Sleep and the HOME menu: the console freezes the program while its clock runs on. A step
+         * of more than a minute between two reads is taken as such time away (loads are shorter:
+         * the longest seen, entering the camp, read no clock for 25 s), and the game is shown
+         * 100 ms for it, as one long frame. Shown whole, 780 s at once reached a pow whose result
+         * underflowed (0.1 to the power 312 at 0x6AE631, owner's Switch 0.5.9-fix1 log,
+         * 2026-12-14), and the game's timers would run on by all the time away. */
+        const uint64_t away_after=60000000000u,away_shown=100000000u;
+        if(host-host_before>away_after){
+            host_away+=host-host_before-away_shown;
+            fprintf(stderr,"clock: %.1f s between two clock reads (sleep or the HOME menu); the game is shown %.1f s\n",
+                    (double)(host-host_before)/1e9,(double)away_shown/1e9);
+        }
+        host_before=host;
+        uint64_t t=last+(host-origin_host-host_away);
         if(t<=previous)t=previous+1u;
         if(t>=((uint64_t)1<<62)){*ok=0;return 0;}
         previous=t;newest=index;
